@@ -135,24 +135,46 @@ namespace HermesInstallCn
 
         private static int Main(string[] args)
         {
-            string script = Path.Combine(Path.GetTempPath(), "hermes-install-cn.ps1");
-
-            if (args.Length == 1 &&
+            bool selftest = args.Length == 1 &&
                 (args[0].Equals("--selftest", StringComparison.OrdinalIgnoreCase) ||
-                 args[0].Equals("-SelfTest", StringComparison.OrdinalIgnoreCase)))
+                 args[0].Equals("-SelfTest", StringComparison.OrdinalIgnoreCase));
+
+            byte[] payload = ReadEmbedded();
+
+            // 解出内嵌脚本：多候选目录回退（%LOCALAPPDATA% → %TEMP%\子目录 → %TEMP% → 程序目录）。
+            // 老写法写死 %TEMP%\hermes-install-cn.ps1，被只读文件/杀软/策略挡一下就抛“拒绝访问”，
+            // 用户除了看到一行异常什么也做不了。
+            string note;
+            string script;
+            try
             {
-                byte[] data = ReadEmbedded();
-                File.WriteAllBytes(script, data);
+                script = ScriptDeploy.Deploy(payload, out note);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("Hermes Install CN - 部署内嵌安装脚本失败");
+                Console.Error.WriteLine(ex.Message);
+                if (args.Length == 0)
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("  按回车关闭窗口...");
+                    try { Console.ReadLine(); } catch { }
+                }
+                return 2;
+            }
+
+            if (selftest)
+            {
                 Console.WriteLine("Hermes Install CN - CLI launcher selftest");
-                Console.WriteLine("  embedded : " + data.Length + " bytes");
-                Console.WriteLine("  sha256   : " + Sha256Hex(data));
-                Console.WriteLine("  extracted: " + script);
+                Console.WriteLine("  embedded : " + payload.Length + " bytes");
+                Console.WriteLine("  sha256   : " + Sha256Hex(payload));
+                foreach (string line in note.TrimEnd().Split(new string[] { Environment.NewLine, "\n" }, StringSplitOptions.RemoveEmptyEntries))
+                    Console.WriteLine("  " + line.Trim());
                 Console.WriteLine("  RESULT   : OK");
                 return 0;
             }
 
-            // 正常安装：解出脚本 → 本控制台直接跑（UseShellExecute=false 继承控制台，输出原样滚动）
-            File.WriteAllBytes(script, ReadEmbedded());
+            // 正常安装：脚本已在上面落地 → 本控制台直接跑（UseShellExecute=false 继承控制台，输出原样滚动）
 
             // 控制台预处理（记录现场，子进程结束后还原）：
             //  1) 打开 VT —— 进度工具走 ANSI 整行擦除，根治回车重绘残帧叠字

@@ -18,6 +18,7 @@ if ($Only -in @('all','cli')) {
     & $csc /nologo /target:exe /platform:anycpu /optimize+ `
         /out:"$dist\windows-hermes-install-cn-cli-x64.exe" `
         /resource:"$ps1",hermes_install_cn.installer.ps1 `
+        (Join-Path $root 'src\common\ScriptDeploy.cs') `
         (Join-Path $root 'src\cli\Program.cs')
     if ($LASTEXITCODE -ne 0) { throw 'CLI 编译失败' }
     Write-Host ("  [OK] CLI  → " + (Join-Path $dist 'windows-hermes-install-cn-cli-x64.exe')) -ForegroundColor Green
@@ -28,6 +29,7 @@ if ($Only -in @('all','gui')) {
         /r:System.Windows.Forms.dll /r:System.Drawing.dll `
         /out:"$dist\windows-hermes-install-cn-gui-x64.exe" `
         /resource:"$ps1",hermes_install_cn.installer.ps1 `
+        (Join-Path $root 'src\common\ScriptDeploy.cs') `
         (Join-Path $root 'src\gui\Program.cs')
     if ($LASTEXITCODE -ne 0) { throw 'GUI 编译失败' }
     Write-Host ("  [OK] GUI  → " + (Join-Path $dist 'windows-hermes-install-cn-gui-x64.exe')) -ForegroundColor Green

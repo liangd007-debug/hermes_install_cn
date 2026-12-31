@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
+using HermesInstallCn;
 
 namespace HermesInstallCnGui
 {
@@ -23,17 +24,16 @@ namespace HermesInstallCnGui
         [STAThread]
         private static int Main(string[] args)
         {
-            string script = Path.Combine(Path.GetTempPath(), "hermes-install-cn.ps1");
-
             if (args.Length == 1 && args[0].Equals("--selftest", StringComparison.OrdinalIgnoreCase))
             {
                 try
                 {
                     byte[] data = ReadEmbedded();
-                    File.WriteAllBytes(script, data);
+                    string note;
+                    string path = ScriptDeploy.Deploy(data, out note);
                     string sha = Sha256Hex(data);
                     string report = "GUI selftest OK\r\nembedded=" + data.Length
-                        + "\r\nsha256=" + sha + "\r\nextracted=" + script;
+                        + "\r\nsha256=" + sha + "\r\n" + note;
                     File.WriteAllText(
                         Path.Combine(Path.GetTempPath(), "hermes-gui-selftest.txt"),
                         report, Encoding.UTF8);
@@ -54,7 +54,7 @@ namespace HermesInstallCnGui
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm(script));
+            Application.Run(new MainForm());
             return 0;
         }
 
@@ -96,7 +96,7 @@ namespace HermesInstallCnGui
 
     internal sealed class MainForm : Form
     {
-        private readonly string _scriptPath;
+        private string _scriptPath;
         private CheckBox _cbPersist;
         private CheckBox _cbNoDesktop;
         private TextBox _txtProxy;
@@ -109,9 +109,8 @@ namespace HermesInstallCnGui
         private bool _animRunning;
         private Process _proc;
 
-        public MainForm(string scriptPath)
+        public MainForm()
         {
-            _scriptPath = scriptPath;
             BuildUi();
         }
 
@@ -136,12 +135,13 @@ namespace HermesInstallCnGui
             Label info = new Label();
             info.AutoSize = false;
             info.Dock = DockStyle.Top;
-            info.Height = 74;
+            info.Height = 92;
             info.Padding = new Padding(10, 8, 10, 4);
             info.ForeColor = Color.FromArgb(60, 60, 60);
             info.Text =
                 "固定默认行为（无需选择）：加速策略自动开启（GitHub 秒失败→切官方镜像，三道护栏自动降级）；" +
                 "无人值守安装；默认安装桌面图形版。\r\n" +
+                "Windows 10 / 11 22H2 之前：官方 MSIX 安装包要求 Build 22621+，装不上；本工具走官方源码安装器构建桌面版。\r\n" +
                 "参数区只保留确实需要你决定的三项。";
             this.Controls.Add(info);
 
@@ -313,11 +313,13 @@ namespace HermesInstallCnGui
                 return;
             }
 
-            // 解出内嵌脚本（ASCII 路径，避开中文/引号问题）
-            try { File.WriteAllBytes(_scriptPath, Program.Embedded()); }
+            // 解出内嵌脚本（多候选目录回退：%LOCALAPPDATA% → %TEMP%\hermes-install-cn → %TEMP% → 程序目录）
+            string note;
+            try { _scriptPath = ScriptDeploy.Deploy(Program.Embedded(), out note); }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "无法写出安装脚本：" + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                AppendLog(ex.Message);
+                MessageBox.Show(this, "无法写出安装脚本：" + Environment.NewLine + Environment.NewLine + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -337,6 +339,8 @@ namespace HermesInstallCnGui
             psi.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
             _txtLog.Clear();
+            AppendLog(note.TrimEnd());
+            AppendLog(string.Empty);
             _btnRun.Enabled = false;
             _animX = 0;
             _animRunning = true;

@@ -62,6 +62,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\temp\hermes_install_cn\in
 - 验绿标志：`[OK] app products and hermes command ready` → `Desktop ready: …\Hermes.exe` → `Hermes Agent install complete`；
 - 装完体检：`hermes doctor`（全新安装唯一 issue 应为"配置 API key"）。
 
+> **受限机器（企业机/装了 360、火绒、深信服 EDR、组策略锁用户目录）**：表现为脚本落地跑到 exe 同目录、`工作目录` 变 `%TEMP%`、`%APPDATA%\pip` 建目录被拒。**右键 exe → 以管理员身份运行**即可通过（2026-12-31 实机验证）；提权要用当前账号（UAC 弹窗点“是”），不要用“以其他用户身份”，否则会装进另一个账号的 profile，普通用户找不到 `hermes`。
+
 ### 2.2、Windows 图形版
 
 - 双击 `dist\windows-hermes-install-cn-gui-x64.exe`；
@@ -103,13 +105,14 @@ hermes desktop         # 启动桌面版（首次会注册应用菜单项）
 
 ## 3、参数说明
 
-### 3.1、Windows（3 个）
+### 3.1、Windows（4 个）
 
 | 参数 | 作用 |
 | ---- | ---- |
 | `-Persist` | setx 固化 UV 两个镜像变量到用户环境（新窗口生效，以后 hermes update 也走国内源） |
 | `-Proxy ip:端口` | 走真代理，如 `-Proxy 66.66.66.1:10808`（会自动关闭加速策略） |
 | `-NoDesktop` | 默认装桌面图形版；加此参数只装命令行版 |
+| `-DryRun` | 只测镜像连通性 + 打印本次选线，不写 pip.ini/.npmrc、不 setx、不跑安装器（体检/排障用） |
 
 已删除的历史参数（旧课件/旧命令里出现会直接报"参数不存在"）：`-SkipProbe`、`-SkipWarmup`、`-SkipBrowser`、`-Channel`、`-FastGitHub`、`-NonInteractive`、`-PyMirror`——前四个场景如今全是默认行为，无需再传。
 
@@ -136,7 +139,7 @@ hermes desktop         # 启动桌面版（首次会注册应用菜单项）
 
 | 阶段 | 做什么 | 关键点 |
 | ---- | ---- | ---- |
-| [1/5] 下载镜像站连通性测试 | 对 7 个目标逐个测连通（清华 PyPI、阿里 PyPI 备选、npm 淘宝、gh-proxy、npmmirror 的 Python PBS、hermes-assets 官方兜底、安装器本体） | 正常几秒；单站超时上限 8 秒，失败自动回退直连；**安装器本体不可达会直接中断** |
+| [1/5] 下载镜像站连通性测试 | 对 8 个目标逐个测连通（清华 PyPI、阿里 PyPI 备选、npm 淘宝、gh-proxy、npmmirror 的 Python PBS、hermes-assets 官方兜底、安装器主站 hermesagent.com、安装器备站 hermes-agent.nousresearch.com） | 正常几秒；单站超时上限 8 秒，失败自动回退直连；**主备安装器都不可达才中断** |
 | [2/5] 选择加速线路 | 按测试结果决定 PyPI 用谁、clone 走不走 gh-proxy、Python 本体镜像选谁 | 探测结果决定加速策略开不开 |
 | [3/5] 提前安装 Python 环境 | 从官方安装器源码现读 uv 下载地址与 sha256（不写死版本），校验下载 uv，再用镜像把 Python 装进 uv 托管目录 | **仅加速开启时执行**；失败自动关闭加速策略继续装，绝不中断 |
 | [4/5] 写入加速配置 | 进程级环境变量（本轮生效）+ 用户级持久文件：`~/.npmrc`、pip.ini、`~/.config/pip/pip.conf` | 持久层保证以后 `hermes update` 也走国内源 |
@@ -240,12 +243,44 @@ SHELL=/bin/bash shc -r -f install-bin.sh -o linux-hermes-install-cn-x86_64
 | `ELECTRON_MIRROR` | electron 本体镜像 | @electron/get |
 | `ELECTRON_DISABLE_SANDBOX` | root 下桌面版显式开 --no-sandbox | hermes_cli/main_desktop.py |
 
-### 7.2、官方图形安装器 Hermes-Setup.exe 是什么
+### 7.2、官方图形安装器（Hermes-Setup / Hermes Agent Installer.exe）
 
-- Tauri 实现的约 8MB 在线安装器，本体字符串原话：**signed installer that drives scripts/install.ps1**——它就是同一份 install.ps1 的图形驱动（`-Manifest` 读 stage 表逐段执行、自带脚本缓存）；
-- **脚本路径本身就能完成含桌面版在内的全量安装**（2026-10 Windows 实测：从零到桌面快捷方式全绿），图形版与脚本不是二选一。
+- 2026-10 那版约 8MB、Tauri 实现，本体字符串原话：**signed installer that drives scripts/install.ps1**——就是同一份 install.ps1 的图形驱动（`-Manifest` 读 stage 表逐段执行）；
+- 2026-12 官网发的 `Hermes Agent Installer.exe` 只有 813KB，实现换了：二进制里是 `PackageManagerDeploy` + `.msix / .msixbundle` 下载部署逻辑，也就是 **MSIX 安装包下载器**，仍然卡在 Build 22621+ 上；
+- 两个图形安装器在 Windows 10 上都走不通，**脚本路径（本项目，含 `-IncludeDesktop`）才是能装成的路**：2026-10 实测从零到桌面快捷方式全绿。
 
-### 7.3、upstream-install.sh 的用途
+### 7.3、官方 MSIX 桌面安装包与 Windows 10（2026-12 官方新发布）
+
+- 官方现在主推 **MSIX 包**（Microsoft Store / `.appinstaller` → `HermesBundled-*.msixbundle`），文档写死要求 **Windows 11 22H2 / Build 22621+**；
+- Windows 10（19xxx，含 22H2 的 19045）上必然失败：`应用安装失败 0x80073cfd / 该程序包要求 Windows.Desktop 设备系列运行操作系统版本 10.0.22621.0 或更高版本`；
+- 官网下的 `Hermes Agent Installer.exe`（Hermes-Setup）**也是 MSIX 下载器**（二进制里是 `PackageManagerDeploy` + `.msix/.msixbundle` 下载逻辑），Win10 上同样装不上，别在这条路上耗；
+- **Win10 唯一路径 = 官方源码安装器 `install.ps1`**（官方文档原话：On Windows 10 … use the Windows source installer (`install.ps1`) or WSL2），本项目封装的正是它，`-IncludeDesktop` 从源码构建桌面版，不用 MSIX；
+- 启动器现在会在 Build < 22621 的机器上直接打印这条结论，省得用户再去试官方包。
+
+### 7.4、内嵌脚本落地位置（2026-12 修：拒绝访问）
+
+老版本把内嵌脚本写死写到 `%TEMP%\hermes-install-cn.ps1`，只要这个文件变成只读（上一次提权运行/清理工具/杀软留下），`File.WriteAllBytes` 就抛 `对路径…的访问被拒绝`，界面只剩一句错误，装不了也查不出原因。
+
+现在按顺序尝试四个位置，成功即用，全失败才报错（错误里逐条列出每个候选的真实原因）：
+
+| 顺序 | 位置 | 说明 |
+| ---- | ---- | ---- |
+| 1 | `%LOCALAPPDATA%\hermes-install-cn\` | 首选，自有目录，不进 %TEMP% 根目录 |
+| 2 | `%TEMP%\hermes-install-cn\` | 临时目录子目录 |
+| 3 | `%TEMP%\` | 老的兼容位置 |
+| 4 | exe 所在目录 | 最后兜底 |
+
+写入前会清掉旧文件的只读/隐藏属性，失败重试 3 次再换下一个候选。同理 `install-cn.ps1` 的工作目录（官方安装器缓存、uv 包）也从 `%TEMP%` 挪到了 `%LOCALAPPDATA%\hermes-install-cn\`。
+
+**写入被拒 ≠ 安装失败**：`[4/5]` 的 pip.ini / .npmrc / setx 全部是"锦上添花"，现在逐个包 try/catch，写不进去只打黄字警告并继续；`[3/5]` 官方安装器下载失败会用 curl.exe 再试一次，仍失败就关掉加速策略继续。
+
+**受限企业机的典型症状**（2026-12-31 实机报障）：杀软/组策略不允许非信任程序写用户目录时——
+
+- 启动器四个候选会一路回退到 exe 所在目录（日志里 `脚本落地: …\Desktop\dp_work\hermes-install-cn.ps1`），`工作目录` 会是 `%TEMP%`；
+- `%APPDATA%\pip` 建目录被拒 → 现在只警告，不再 exit 1；
+- 但**官方安装器自己也要写 `%LOCALAPPDATA%\hermes`**，所以这种机器必须先加白名单或用管理员身份运行，否则装到 clone/建 venv 一样失败。
+
+### 7.5、upstream-install.sh 的用途
 
 | 文件 | 谁在用 |
 | ---- | ---- |
@@ -254,7 +289,24 @@ SHELL=/bin/bash shc -r -f install-bin.sh -o linux-hermes-install-cn-x86_64
 
 ---
 
-## 8、验收记录（截至 2026-10-19）
+## 8、验收记录（截至 2026-12-31）
+
+### 8.1、2026-12-31（修复"访问被拒绝"，对齐官方 2026-12 变更）
+
+| 场景 | 做法 | 结果 |
+| ---- | ---- | ---- |
+| 正常 | `cli --selftest` | exit 0，落地 `%LOCALAPPDATA%\hermes-install-cn\hermes-install-cn.ps1` |
+| 用户报障复现 | `%TEMP%\hermes-install-cn.ps1` 置只读后跑旧 exe | 复现 `UnauthorizedAccessException: 对路径…的访问被拒绝`（与截图一致） |
+| 同一场景跑新 exe | 只读残留仍在 | exit 0，自动落到 `%LOCALAPPDATA%`，不再受影响 |
+| 首选目录被禁写 | `icacls %LOCALAPPDATA%\hermes-install-cn /deny ld:(OI)(CI)(W)` | exit 0，回退到 `%TEMP%\hermes-install-cn\`，报告里打印 `[跳过] … UnauthorizedAccessException` |
+| 四个候选全禁写 | 四个目录同时 deny | exit 2，逐条列出四个候选的失败原因 + 处置建议，不静默 |
+| GUI 自检 | `windows-…-gui-x64.exe --selftest` | exit 0，指纹与 CLI 一致（27416 bytes / d8ebb622…） |
+| 脚本体检 | `install-cn.ps1 -DryRun` | 8 个探测全 OK（含 hermesagent.com 主站与备站），打印选线后正常退出，未改本机任何配置 |
+| 受限机器（2026-12-31 用户报障二次） | `%APPDATA%\pip` 建目录被拒（模拟）+ 工作目录/临时目录全禁写 | 配置文件写失败只打黄字警告、脚本继续；工作目录按 `%LOCALAPPDATA%` → `%TEMP%\hermes-install-cn` → `%TEMP%` 逐个探测可写后落位；官方安装器缓存名带 `$PID`，不再撞旧只读残留 |
+
+对着 2026-12 的官方安装器（101590 bytes，uv 引脚 0.13.5、PortableGit 2.56.1、Python 3.14）复验：uv 下载块正则与 sha256 解析仍命中，`-IncludeDesktop`/`-NonInteractive`/`HERMES_REPO_URL`/`HERMES_INSTALL_CHANNEL` 均在，主备域名返回同一份内容。
+
+### 8.2、2026-10-19（首版）
 
 - **Windows 冷启动全量**（全新快照 + 零参数）：全绿 exit 0，双快捷方式（开始菜单 + 桌面），`hermes doctor` 唯一 issue = 配置 API key；
 - **命令行 exe**：编译通过，`--selftest` 内嵌指纹与母本一致；

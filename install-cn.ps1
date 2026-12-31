@@ -21,6 +21,7 @@
     -Persist                setx 固化镜像变量（新窗口生效，以后 hermes update 也走国内源）
     -Proxy ip:端口           走指定代理，如 -Proxy 66.66.66.1:10808（会自动关闭加速策略）
     -NoDesktop              默认安装桌面图形版；加此参数跳过（只装命令行版）
+  -DryRun                  只测镜像连通性 + 打印本次选线，不写配置、不装任何东西
   示例：
     .\install-cn.ps1                          # 默认：加速 + 无人值守 + 桌面版
     .\install-cn.ps1 -Proxy 66.66.66.1:10808  # 走真代理（自动关加速策略）
@@ -33,7 +34,8 @@
 param(
   [switch]$Persist,
   [string]$Proxy = '',
-  [switch]$NoDesktop
+  [switch]$NoDesktop,
+  [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,10 +49,33 @@ $GHPROXY     = 'https://gh-proxy.com/https://github.com'
 $REPO_MIRROR = 'https://gh-proxy.com/https://github.com/NousResearch/hermes-agent.git'
 $PBS_NPM     = 'https://registry.npmmirror.com/-/binary/python-build-standalone'
 $PBS_GHP     = 'https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download'
-$UV_ZIP_PROBE = "$GHPROXY/astral-sh/uv/releases/download/0.12.3/uv-x86_64-pc-windows-msvc.zip"
+$UV_ZIP_PROBE = "$GHPROXY/astral-sh/uv/releases/latest"   # 不钉版本号：uv 升级后旧地址 404 会把可用镜像误判成不可用
 # 原版自带的官方兜底镜像（uv/PortableGit 下载失败时它顶上），第1步会测试它是否可用：
-$HERMES_ASSETS = 'https://hermes-assets.nousresearch.com/upstream/sha256/b23350c79e8ad0192b8124af13a0f17e8d4e4549524785e1aef389ae5a06990e'
-$INSTALLER_URL = 'https://hermes-agent.nousresearch.com/install.ps1'
+# 探测地址用 Stable 更新源文件（长期存在），不要用某个具体 sha 地址——sha 随引脚换代会被回收
+$HERMES_ASSETS = 'https://hermes-assets.nousresearch.com/releases/win32/stable/stable.appinstaller'
+# 安装器本体：官方文档现在写 hermesagent.com，老域名返回的是同一份内容 → 主备各留一份
+$INSTALLER_URLS = @('https://hermesagent.com/install.ps1', 'https://hermes-agent.nousresearch.com/install.ps1')
+$INSTALLER_URL = $INSTALLER_URLS[0]
+# 工作目录：自有目录优先（%TEMP% 根目录容易被清理工具/杀软留下只读残留），都被拒则逐个回退
+function Test-DirWritable([string]$Dir) {
+  if (-not $Dir) { return $false }
+  try {
+    New-Item -ItemType Directory -Force -Path $Dir -ErrorAction Stop | Out-Null
+    $probe = Join-Path $Dir ('.w-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    Set-Content -Path $probe -Value 'x' -ErrorAction Stop
+    Remove-Item -Path $probe -Force -ErrorAction SilentlyContinue
+    return $true
+  } catch { return $false }
+}
+$WORK_DIR = $null
+foreach ($cand in @((Join-Path $env:LOCALAPPDATA 'hermes-install-cn'), (Join-Path $env:TEMP 'hermes-install-cn'), $env:TEMP)) {
+  if (Test-DirWritable $cand) { $WORK_DIR = $cand; break }
+}
+if (-not $WORK_DIR) {
+  Write-Host '    [!!] %LOCALAPPDATA% 和 %TEMP% 都不让写：杀软/组策略在拦非信任程序写用户目录，' -ForegroundColor Red
+  Write-Host '         装到一半必然失败（官方安装器自己也要写 %LOCALAPPDATA%\hermes）。先把本程序加白名单，或用管理员身份运行。' -ForegroundColor Red
+  $WORK_DIR = $env:TEMP
+}
 
 # 指定代理时：.NET 的连通性测试/下载 与 子进程 git/curl/uv 都走它（进程级，脚本结束自动还原）
 # 写法：-Proxy ip:端口，如 -Proxy 66.66.66.1:10808
@@ -96,9 +121,37 @@ function Test-Mirror([string]$Url, [int]$Sec = 8) {
   }
 }
 
+function Save-OfficialInstaller([string]$Path) {
+  # 每次现拉最新安装器（约 100KB）：缓存旧脚本 = 跑上一版引脚，失败原因会更加难查。
+  # 主站挂了换备站；IWR 被拦就换 curl.exe 再试（两者走不同的 HTTP 栈，杀软往往只拦一头）。
+  if (Test-Path $Path) { try { Set-ItemProperty -Path $Path -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue } catch { } }
+  foreach ($u in $INSTALLER_URLS) {
+    try {
+      Invoke-WebRequest -Uri $u -OutFile $Path -UseBasicParsing -TimeoutSec 180
+      if ((Get-Content -Raw $Path) -match 'Hermes Agent') { return $true }
+    } catch { }
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+      try {
+        & curl.exe -fsSL --max-time 180 -o $Path $u 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $Path) -and ((Get-Content -Raw $Path) -match 'Hermes Agent')) { return $true }
+      } catch { }
+    }
+  }
+  return ((Test-Path $Path) -and ((Get-Content -Raw $Path -ErrorAction SilentlyContinue) -match 'Hermes Agent'))
+}
+
 Write-Host '+---------------------------------------------------------' -ForegroundColor Cyan
 Write-Host '|  Hermes Agent 国内加速安装（启动器 · 官方脚本零改动）' -ForegroundColor Cyan
 Write-Host '+---------------------------------------------------------' -ForegroundColor Cyan
+
+# 官方桌面版走 MSIX（Windows 11 22H2 / Build 22621+ 才有），Win10 上必然 0x80073CFD。
+# 这条提示就是给 Win10 用户的答案：不是装不上，是走另一条路（源码安装器 + 源码构建桌面版）。
+$osBuild = [Environment]::OSVersion.Version.Build
+if ($osBuild -lt 22621) {
+  Write-Host ''
+  Write-Host ('  检测到 Windows Build ' + $osBuild + '（低于 22621）：官方桌面版 MSIX 安装包装不了（0x80073CFD），') -ForegroundColor Yellow
+  Write-Host '  本启动器改走官方源码安装器 + 源码构建桌面版（-IncludeDesktop），功能一致，只是不用 MSIX。' -ForegroundColor Yellow
+}
 
 # ---------- 1/5 下载镜像站连通性测试 ----------
 Write-Host ''
@@ -110,7 +163,8 @@ $probes = [ordered]@{
   'GitHub 代理 gh-proxy'   = $UV_ZIP_PROBE
   'Python PBS npmmirror'   = "$PBS_NPM/"
   '官方兜底 hermes-assets' = $HERMES_ASSETS
-  '安装器本体'             = $INSTALLER_URL
+  '安装器主站 hermesagent.com'        = $INSTALLER_URLS[0]
+  '安装器备站 hermes-agent.nousresearch.com' = $INSTALLER_URLS[1]
 }
 $up = @{}
 foreach ($k in $probes.Keys) {
@@ -119,9 +173,14 @@ foreach ($k in $probes.Keys) {
   if ($ok) { Write-Host ('    [OK] ' + $k) -ForegroundColor Green }
   else     { Write-Host ('    [!!] ' + $k + '  不可用，自动回退直连') -ForegroundColor Red }
 }
-if (-not $up['安装器本体']) {
-  throw '官方安装器地址访问不了，检查网络后重跑（本脚本未做任何改动）'
+$installerUrl = $null
+if ($up['安装器主站 hermesagent.com']) { $installerUrl = $INSTALLER_URLS[0] }
+elseif ($up['安装器备站 hermes-agent.nousresearch.com']) { $installerUrl = $INSTALLER_URLS[1] }
+if (-not $installerUrl) {
+  throw '官方安装器地址访问不了（主站/备站都不通），检查网络后重跑（本脚本未做任何改动）'
 }
+$INSTALLER_URLS = @($installerUrl) + @($INSTALLER_URLS | Where-Object { $_ -ne $installerUrl })
+Write-Host ('    工作目录 ' + $WORK_DIR)
 if (-not $up['官方兜底 hermes-assets']) {
   Write-Host '    警告：官方兜底镜像也不通，uv/PortableGit 将只能直连 GitHub' -ForegroundColor Yellow
 }
@@ -154,7 +213,7 @@ $directHosts = @(
   'hermes-assets.nousresearch.com', 'gh-proxy.com', 'registry.npmmirror.com',
   'pypi.tuna.tsinghua.edu.cn', 'mirrors.aliyun.com', 'nodejs.org', 'unofficial-builds.nodejs.org',
   'cdn.playwright.dev', 'registry.npmjs.org', 'ffmpeg.martin-riedl.de', 'packages.termux.dev',
-  'archive.ubuntu.com', 'ports.ubuntu.com', 'hermes-agent.nousresearch.com', 'localhost', '127.0.0.1',
+  'archive.ubuntu.com', 'ports.ubuntu.com', 'hermes-agent.nousresearch.com', 'hermesagent.com', 'localhost', '127.0.0.1',
   # 没有镜像兜底的源，掐了就是硬失败，必须放行（2026-10 实测教训）：
   # uv sync --frozen 按 uv.lock 里记死的 files.pythonhosted.org 下载依赖，
   # 清华变量只影响解析/新装，改不了已锁地址——所以依赖走直连（Fastly CDN 实测约 3.6MB/s）
@@ -167,19 +226,32 @@ if ($Proxy) { $fastWhy = '已指定 -Proxy 代理，GitHub 走代理即可，加
 elseif (-not $useRepoMirror) { $fastWhy = 'gh-proxy 镜像 clone 未生效，断 GitHub 会连 clone 一起断，加速策略自动关闭' }
 else { $fastOn = $true }
 
+# ---------- -DryRun：测完连通性、定完线路就停（不写配置、不装 Python、不跑安装器） ----------
+if ($DryRun) {
+  Write-Host ''
+  Write-Host '  -DryRun 结论（本机未做任何改动）：' -ForegroundColor Cyan
+  Write-Host ('    PyPI        ' + $(if ($pypi) { $pypi } else { '官方直连（镜像全挂）' }))
+  Write-Host ('    Python 本体 ' + $(if ($pyMirrorUrl) { $pyMirrorUrl } else { '官方直连 GitHub（慢/易超时）' }))
+  Write-Host ('    源码 clone  ' + $(if ($useRepoMirror) { 'gh-proxy 镜像' } else { '官方直连 GitHub' }))
+  Write-Host ('    安装器      ' + $installerUrl)
+  Write-Host ('    GitHub 策略 ' + $(if ($fastOn) { '开（GitHub 秒失败 → 切 hermes-assets 兜底）' } else { $fastWhy }))
+  Write-Host '    -DryRun 结束：没有写 pip.ini/.npmrc、没有 setx、没有执行安装器。' -ForegroundColor Green
+  exit 0
+}
+
 # ---------- 3/5 提前安装 Python 环境（FastGitHub 的必需前置） ----------
 # 实测（安装器钉的 uv 0.12.3，2026-10）：安装器下载 Python 用的 uv python install 不认代理白名单 NO_PROXY，
 # 只要进程里有代理就会走隧道（tunnel/dns 报错），白名单拦不住；uv pip、Python urllib、git 都认。
 # 所以在注入死代理之前，先用"从 install.ps1 源码现读的下载地址+sha256"（与安装器钉的版本
 # 永远一致，不写死版本号）取回 uv，再以 npmmirror 直连把 Python 装进 uv 托管目录——
 # 安装器随后 Get-BootstrapPython 的 uv python find 直接命中、跳过整个下载阶段。
-$installer = Join-Path $env:TEMP 'hermes-install-official.ps1'
+$installer = Join-Path $WORK_DIR ('hermes-install-official-' + $PID + '.ps1')   # 每次进程一个文件名：旧只读残留/并发实例都撞不上
 $warmState = '未执行（未开 FastGitHub 时安装器自己走镜像下载，无此问题）'
 if ($fastOn) {
   Write-Host '[3/5] 提前安装 Python 环境（此阶段不注入代理；装好后安装器会跳过该步）...' -ForegroundColor Yellow
   try {
     if (-not (Test-Path $installer)) {
-      Invoke-WebRequest -Uri $INSTALLER_URL -OutFile $installer -UseBasicParsing -TimeoutSec 180
+      if (-not (Save-OfficialInstaller $installer)) { throw ('官方安装器下载失败（主站/备站都不通，或写入被拒：' + $WORK_DIR + '）') }
     }
     $body = Get-Content -Raw $installer
     if ($body -notmatch 'Hermes Agent') { throw 'install.ps1 内容异常' }
@@ -193,8 +265,8 @@ if ($fastOn) {
     if (-not $uvUrl) { $uvUrl = ([regex]::Match($blk, 'Url\s*=\s*"([^"]+)"')).Groups[1].Value }
     if (-not $uvSha) { throw 'uv 下载块里没解析到 sha256' }
 
-    $uvDir = Join-Path $env:TEMP 'hermes-cn-uv'
-    $uvZip = Join-Path $env:TEMP 'hermes-cn-uv.zip'
+    $uvDir = Join-Path $WORK_DIR 'uv'
+    $uvZip = Join-Path $WORK_DIR 'uv.zip'
     New-Item -ItemType Directory -Force -Path $uvDir | Out-Null
     if (-not (Test-Path (Join-Path $uvDir 'uv.exe'))) {
       Write-Host ('    取 uv：' + $uvUrl) -ForegroundColor DarkGray
@@ -206,8 +278,12 @@ if ($fastOn) {
     }
     $uvExe = Join-Path $uvDir 'uv.exe'
 
-    # 与安装器同款请求（install.ps1 Get-BootstrapPython）：cpython-3.14-windows-<arch>-none
-    $pyReq = 'cpython-3.14-windows-' + $uvArch + '-none'
+    # 与安装器同款请求（install.ps1 Get-BootstrapPython）：cpython-<锁定版本>-windows-<arch>-none
+    # 版本号从安装器源码现读（它取 pm/lock.json 的 python 引脚，默认 3.14）——写死会在官方升级 Python 后静默失效
+    $pyVer = '3.14'
+    $mv = [regex]::Match($body, '\$pyVersion\s*=\s*if[^\r\n]*?\}\s*else\s*\{\s*''([0-9]+\.[0-9]+)''')
+    if ($mv.Success) { $pyVer = $mv.Groups[1].Value }
+    $pyReq = 'cpython-' + $pyVer + '-windows-' + $uvArch + '-none'
     $savedPyMirror = [Environment]::GetEnvironmentVariable('UV_PYTHON_INSTALL_MIRROR')
     if ($pyMirrorUrl) { $env:UV_PYTHON_INSTALL_MIRROR = $pyMirrorUrl }   # 用第1步测试通过的镜像；都挂则走直连（此阶段还没注入代理，安全）
     try {
@@ -235,6 +311,8 @@ if ($fastOn) {
 }
 
 # ---------- 4/5 写入加速配置（环境变量 + 用户级配置文件） ----------
+# 这里全部是"锦上添花"：写不进去只影响以后 hermes update 走不走国内源，
+# 绝不能因为一个 pip.ini 把整个安装打断（2026-12 实测：受限机器上 %APPDATA% 拒绝创建 pip 目录 → 整个安装 exit 1）。
 Write-Host '[4/5] 写入加速配置' -ForegroundColor Yellow
 $env:HERMES_INSTALL_CHANNEL = 'stable'   # 钉死 stable：镜像 clone（非官方 origin）时原版会退化成跟 main，显式 stable 绕过（install.ps1:937）
 if ($useRepoMirror) { $env:HERMES_REPO_URL = $REPO_MIRROR }
@@ -255,13 +333,17 @@ if (-not $pyMirrorUrl) { Write-Host '    提示：Python 本体无镜像（可 s
 if ($pypi) {
   $pipDir = Join-Path $env:APPDATA 'pip'
   $pipIni = Join-Path $pipDir 'pip.ini'
-  $hasPip = (Test-Path $pipIni) -and (Select-String -Path $pipIni -Pattern 'index-url' -Quiet -ErrorAction SilentlyContinue)
-  if ($hasPip) {
-    Write-Host '    pip.ini 已有源配置，不覆盖'
-  } else {
-    New-Item -ItemType Directory -Force -Path $pipDir | Out-Null
-    Set-Content -Path $pipIni -Value "global.index-url = $pypi" -Encoding ASCII
-    Write-Host ('    已写入 ' + $pipIni)
+  try {
+    $hasPip = (Test-Path $pipIni) -and (Select-String -Path $pipIni -Pattern 'index-url' -Quiet -ErrorAction SilentlyContinue)
+    if ($hasPip) {
+      Write-Host '    pip.ini 已有源配置，不覆盖'
+    } else {
+      if (-not (Test-Path $pipDir)) { New-Item -ItemType Directory -Force -Path $pipDir -ErrorAction Stop | Out-Null }
+      Set-Content -Path $pipIni -Value "global.index-url = $pypi" -Encoding ASCII -ErrorAction Stop
+      Write-Host ('    已写入 ' + $pipIni)
+    }
+  } catch {
+    Write-Host ('    [!!] pip.ini 写不进去（' + $_.Exception.Message + '）——安装照常继续，只是 pip/uv 走进程内变量') -ForegroundColor Yellow
   }
 }
 # 用户级 ~/.npmrc —— npm 四层配置里真正的"用户层"。
@@ -274,18 +356,26 @@ $rcWant = @(
   'disturl=https://npmmirror.com/mirrors/node/'
 )
 # 合并策略：这三键以本脚本为准（加速目的），其余行原样保留
-$rcKeep = @()
-if (Test-Path $npmRc) {
-  $rcKeep = Get-Content $npmRc -ErrorAction SilentlyContinue |
-    Where-Object { $_ -notmatch '^\s*(registry|electron_mirror|disturl)=' }
+try {
+  $rcKeep = @()
+  if (Test-Path $npmRc) {
+    $rcKeep = Get-Content $npmRc -ErrorAction SilentlyContinue |
+      Where-Object { $_ -notmatch '^\s*(registry|electron_mirror|disturl)=' }
+  }
+  @($rcKeep + $rcWant) | Set-Content -Path $npmRc -Encoding ASCII -ErrorAction Stop
+  Write-Host ('    已写入/更新 ' + $npmRc + '（registry/electron_mirror/disturl）')
+  Write-Host '    get-windows 预编译改道不走 npmrc（npm 会吞键里的短横线），用进程环境变量'
+} catch {
+  Write-Host ('    [!!] .npmrc 写不进去（' + $_.Exception.Message + '）——安装照常继续，npm/Electron 走进程内变量') -ForegroundColor Yellow
 }
-@($rcKeep + $rcWant) | Set-Content -Path $npmRc -Encoding ASCII
-Write-Host ('    已写入/更新 ' + $npmRc + '（registry/electron_mirror/disturl）')
-Write-Host '    get-windows 预编译改道不走 npmrc（npm 会吞键里的短横线），用进程环境变量' 
 if ($Persist) {
-  if ($pypi) { setx UV_DEFAULT_INDEX $pypi | Out-Null }
-  if ($pyMirrorUrl) { setx UV_PYTHON_INSTALL_MIRROR $pyMirrorUrl | Out-Null }
-  Write-Host '    -Persist：已 setx 固化（新开窗口生效，以后 hermes update 也走国内源）'
+  try {
+    if ($pypi) { setx UV_DEFAULT_INDEX $pypi | Out-Null }
+    if ($pyMirrorUrl) { setx UV_PYTHON_INSTALL_MIRROR $pyMirrorUrl | Out-Null }
+    Write-Host '    -Persist：已 setx 固化（新开窗口生效，以后 hermes update 也走国内源）'
+  } catch {
+    Write-Host ('    [!!] setx 固化失败（' + $_.Exception.Message + '）——本次安装不受影响，只是新窗口不带镜像变量') -ForegroundColor Yellow
+  }
 }
 
 # ---------- 线路总表 ----------
@@ -317,10 +407,10 @@ Write-Host '  提示：装完跑 hermes doctor；中途失败直接重跑本脚�
 Write-Host ''
 
 # ---------- 5/5 执行官方安装器 ----------
-Write-Host '[5/5] 执行官方安装器（未下载过则现拉最新版）...' -ForegroundColor Yellow
-$installer = Join-Path $env:TEMP 'hermes-install-official.ps1'
-if (-not (Test-Path $installer)) {
-  Invoke-WebRequest -Uri $INSTALLER_URL -OutFile $installer -UseBasicParsing -TimeoutSec 180
+Write-Host '[5/5] 执行官方安装器（每次现拉最新版，失败才用缓存副本）...' -ForegroundColor Yellow
+$installer = Join-Path $WORK_DIR ('hermes-install-official-' + $PID + '.ps1')
+if (-not (Save-OfficialInstaller $installer)) {
+  throw ('官方安装器下载失败：主站/备站都拿不到 install.ps1，或写不进 ' + $WORK_DIR + '。检查网络与杀软白名单后重跑。')
 }
 $body = Get-Content -Raw $installer
 if ($body -notmatch 'Hermes Agent') { throw ('下载内容异常：' + $installer) }
